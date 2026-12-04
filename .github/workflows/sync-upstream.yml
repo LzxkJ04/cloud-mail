@@ -1,0 +1,79 @@
+name: Upstream Sync
+
+permissions:
+  contents: write
+
+on:
+  schedule:
+    - cron: "30 0 * * *" # every day
+  workflow_dispatch:
+
+concurrency:
+  group: upstream-sync-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  sync_latest_from_upstream:
+    name: Sync latest commits from upstream repo
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: ${{ github.event.repository.fork }}
+
+    steps:
+      - name: Checkout target repo
+        uses: actions/checkout@v6
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Sync upstream changes
+        id: sync
+        env:
+          UPSTREAM_REPO: maillab/cloud-mail
+          UPSTREAM_BRANCH: main
+          TARGET_BRANCH: main
+          SYNC_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${SYNC_TOKEN:-}" ]; then
+            echo "::error::Repository secret UPSTREAM_SYNC_TOKEN is missing. It must be a token with Contents: write and Workflows: write."
+            exit 1
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch --no-tags upstream "${UPSTREAM_BRANCH}"
+
+          if git merge-base --is-ancestor "upstream/${UPSTREAM_BRANCH}" HEAD; then
+            echo "Already up to date with upstream."
+            echo "updated=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git merge --no-edit "upstream/${UPSTREAM_BRANCH}"
+          echo "updated=true" >> "$GITHUB_OUTPUT"
+
+          basic_auth=$(printf 'x-access-token:%s' "$SYNC_TOKEN" | base64 | tr -d '\n')
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${basic_auth}" push origin "HEAD:${TARGET_BRANCH}"
+
+      - name: Sync failure guidance
+        if: failure() && steps.sync.outcome == 'failure'
+        run: |
+          {
+            echo "## ⚠️ 上游同步未完成 / Upstream synchronization did not complete"
+            echo
+            echo "常见原因：合并上游改动时出现冲突，或仓库 Secret \`UPSTREAM_SYNC_TOKEN\` 缺失/权限不足（需要 Contents: write 与 Workflows: write）。"
+            echo
+            echo "Common causes: a merge conflict with upstream changes, or the \`UPSTREAM_SYNC_TOKEN\` secret is missing or lacks Contents: write / Workflows: write."
+            echo
+            echo "处理方式：在本地合并 \`maillab/cloud-mail\` 的 \`main\` 解决冲突并推送后，再重新运行本工作流。"
+            echo
+            echo "To fix: merge maillab/cloud-mail main locally, resolve conflicts, push, then rerun this workflow."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "[Error] 上游同步失败，请查看日志与 Step Summary。"
+          echo "[Error] Upstream sync failed. See the job log and step summary."
+          exit 1
