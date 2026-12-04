@@ -2,6 +2,7 @@ name: Upstream Sync
 
 permissions:
   contents: write
+  actions: write
 
 on:
   schedule:
@@ -51,14 +52,27 @@ jobs:
           if git merge-base --is-ancestor "upstream/${UPSTREAM_BRANCH}" HEAD; then
             echo "Already up to date with upstream."
             echo "updated=false" >> "$GITHUB_OUTPUT"
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
           git merge --no-edit "upstream/${UPSTREAM_BRANCH}"
           echo "updated=true" >> "$GITHUB_OUTPUT"
 
+          if git diff --name-only "$(git rev-parse HEAD^1)" HEAD | grep -qE '^(mail-worker|mail-vue)/'; then
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+          fi
+
           basic_auth=$(printf 'x-access-token:%s' "$SYNC_TOKEN" | base64 | tr -d '\n')
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${basic_auth}" push origin "HEAD:${TARGET_BRANCH}"
+
+      - name: Trigger deploy
+        if: steps.sync.outcome == 'success' && steps.sync.outputs.deploy == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh workflow run deploy-cloudflare.yml --repo "${{ github.repository }}" --ref main
 
       - name: Sync failure guidance
         if: failure() && steps.sync.outcome == 'failure'
